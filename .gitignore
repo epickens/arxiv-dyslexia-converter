@@ -1,8 +1,13 @@
+test_down_pre_pdfs/
+test_pre_down_pdfs/
+
 # Converter artifacts and temporary files
 /tmp/
 /output/
 /outputs/
+readable/
 *-readable.pdf
+/*-spacing-*.pdf
 *.tmp
 
 # LaTeX build artifacts
