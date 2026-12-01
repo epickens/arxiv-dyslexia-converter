@@ -14,12 +14,15 @@ import math
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import textwrap
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit
@@ -28,10 +31,12 @@ from urllib.request import Request, urlopen
 MAX_DOWNLOAD = 100 * 1024 * 1024
 MAX_EXTRACTED = 500 * 1024 * 1024
 MAX_MEMBERS = 10_000
+BUILD_TIMEOUT = 300
 ID_PATTERN = r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v[1-9]\d*)?"
 DOCUMENT_CLASS = re.compile(r"\\documentclass\s*(?:\[[^\]]*\]\s*)?\{")
 BEGIN_DOCUMENT = re.compile(r"\\begin\s*\{document\}")
 PREFERENCES_MARKER = "\n% Reading preferences added by arxiv-readable.\n"
+PREFERENCES_END = "% End reading preferences added by arxiv-readable.\n"
 
 
 class ConversionError(Exception):
@@ -131,17 +136,28 @@ def download_source(identifier: str, destination: Path) -> None:
     )
     try:
         with urlopen(request, timeout=60) as response, destination.open("wb") as output:
+            length = response.headers.get("Content-Length")
+            try:
+                expected = int(length) if length is not None else None
+            except ValueError as exc:
+                raise ConversionError(
+                    "Invalid Content-Length in the arXiv response."
+                ) from exc
             total = 0
             while chunk := response.read(1024 * 1024):
                 total += len(chunk)
                 if total > MAX_DOWNLOAD:
                     raise ConversionError("Source download exceeds the 100 MiB limit.")
                 output.write(chunk)
+            if expected is not None and total != expected:
+                raise ConversionError(
+                    f"Incomplete arXiv source download ({total} of {expected} bytes)."
+                )
     except HTTPError as exc:
         raise ConversionError(
             f"arXiv returned HTTP {exc.code}; check the ID and source availability."
         ) from exc
-    except (URLError, TimeoutError) as exc:
+    except (HTTPException, URLError, TimeoutError) as exc:
         raise ConversionError(f"Could not download the arXiv source: {exc}") from exc
 
 
@@ -150,6 +166,10 @@ def unpack_source(archive: Path, destination: Path) -> None:
     destination.mkdir()
     try:
         package = tarfile.open(archive, "r:*")
+    except EOFError as exc:
+        raise ConversionError(
+            "The source archive ended before it was complete."
+        ) from exc
     except tarfile.ReadError:
         package = None
     if package is not None:
@@ -225,7 +245,30 @@ def patch_preamble(
     # arXiv templates often request pdfLaTeX this way. Both supported engines
     # already produce PDF; leave other pdfTeX-specific code for manual review.
     # Replace our previous settings when rebuilding an already converted source.
-    preamble = text[: begin.start()].split(PREFERENCES_MARKER, 1)[0]
+    preamble = text[: begin.start()]
+    start_marker = re.search(
+        r"\r?\n" + re.escape(PREFERENCES_MARKER.strip()) + r"\r?\n", preamble
+    )
+    following = ""
+    if start_marker:
+        old_settings = preamble[start_marker.end() :]
+        preamble = preamble[: start_marker.start()]
+        end = re.search(
+            r"(?m)^" + re.escape(PREFERENCES_END.rstrip()) + r"\r?\n", old_settings
+        )
+        if end is None:
+            # Older copies ended the generated block with this hook.
+            end = re.search(
+                r"(?m)^\\AddToHook\{begindocument/end\}\{\\setstretch\{[^{}\n]+\}"
+                r"\\normalfont\}\r?\n",
+                old_settings,
+            )
+            if end is None:
+                raise ConversionError(
+                    "Cannot locate the end of the old reading settings. "
+                    "Add the end marker after the generated block or reuse the archive."
+                )
+        following = old_settings[end.end() :]
     output_hints = list(
         re.finditer(
             r"(?m)^[ \t]*\\pdfoutput[ \t]*=?[ \t]*1[ \t]*\r?$",
@@ -317,14 +360,26 @@ def patch_preamble(
             "displaymath",
         )
     )
+    acm_spacing_notice = (
+        "\\typeout{arxiv-readable: acmart keeps its class line spacing}%\n"
+        if spacing != 1
+        else ""
+    )
     override = (
         PREFERENCES_MARKER + original_fonts + "\\makeatletter\n"
+        "\\begingroup\\ttfamily\\xdef\\arxivreadablettencoding{\\f@encoding}\\endgroup\n"
         "\\@ifpackageloaded{fontspec}{}{\\RequirePackage[no-math]{fontspec}}\n"
-        "\\makeatother\n"
-        "\\RequirePackage{setspace}\n"
+        # acmart typesets the title inside its own group. An extra group around
+        # maketitle loses class state, and acmart checks the exact stretch macro.
+        "\\@ifclassloaded{acmart}{%\n"
+        "\\AddToHook{cmd/@mktitle/before}{\\arxivreadableoriginalfont}%\n"
+        f"{acm_spacing_notice}"
+        "}{%\n\\RequirePackage{setspace}\n"
         "\\AddToHook{cmd/maketitle/before}{\\begingroup\\arxivreadableoriginalfont"
         "\\setstretch{\\arxivreadablestretch}}\n"
         "\\AddToHook{cmd/maketitle/after}{\\endgroup}\n"
+        f"\\AddToHook{{begindocument/end}}{{\\setstretch{{{spacing:g}}}}}%\n"
+        "}\n\\makeatother\n"
         # Loading fontspec may replace a legacy font. Restore the original
         # default as the height reference, then let setmainfont replace it.
         "\\let\\encodingdefault\\arxivreadableencodingdefault\n"
@@ -332,10 +387,14 @@ def patch_preamble(
         "\\renewcommand{\\familydefault}{\\rmdefault}\n"
         f"\\setmainfont[{options}]{{{name}}}\n"
         f"\\setsansfont[{options}]{{{name}}}\n"
-        f"\\AddToHook{{begindocument/end}}{{\\setstretch{{{spacing:g}}}\\normalfont}}\n"
+        "\\let\\ttdefault\\arxivreadablettdefault\n"
+        "\\AddToHook{ttfamily}{\\fontencoding{\\arxivreadablettencoding}}\n"
+        "\\AddToHook{begindocument/end}{\\normalfont}\n" + PREFERENCES_END
     )
     try:
-        main.write_bytes((preamble + override + text[begin.start() :]).encode(encoding))
+        main.write_bytes(
+            (preamble + override + following + text[begin.start() :]).encode(encoding)
+        )
     except UnicodeEncodeError as exc:
         raise ConversionError(
             "The requested font name cannot be encoded in this legacy TeX file."
@@ -348,6 +407,9 @@ def latex_failure(source: Path, main: Path, log: Path) -> str:
     details = []
     summary = "LaTeX build failed; see the full log for details."
     for index, line in enumerate(lines):
+        if line.startswith(("bwrap:", "sandbox-exec:")):
+            summary = f"Could not start the TeX sandbox: {line}"
+            break
         located = re.match(r"^(.+?):(\d+):\s*(.+)$", line)
         message = located[3] if located else line[2:] if line.startswith("! ") else None
         if message is None or message.startswith("==>"):
@@ -392,6 +454,131 @@ def latex_failure(source: Path, main: Path, log: Path) -> str:
     )
 
 
+MACOS_TEX_PROFILE = """
+(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec process-fork)
+(allow signal (target same-sandbox))
+(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))
+(allow file-read-metadata)
+(allow file-read* file-map-executable
+  (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/local/texlive")
+  (subpath "/Library/TeX") (subpath "/Library/Fonts")
+  (subpath "/Library/Perl") (subpath "/System")
+  (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/opt")
+  (subpath (param "FONTS")))
+(allow mach-lookup (global-name "com.apple.fonts"))
+(allow file-read* file-write* (subpath (param "SOURCE")))
+"""
+
+
+def sandbox_executable() -> str:
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        return "/usr/bin/sandbox-exec"
+    if sys.platform == "linux" and (binary := shutil.which("bwrap")):
+        return binary
+    raise ConversionError(
+        "Isolated builds require macOS sandbox-exec or Linux bubblewrap (bwrap)."
+    )
+
+
+def sandbox_command(source: Path, state: Path, command: list[str]) -> list[str]:
+    executable = sandbox_executable()
+    if sys.platform == "darwin":
+        return [
+            executable,
+            "-D",
+            f"SOURCE={source}",
+            "-D",
+            f"FONTS={Path.home() / 'Library/Fonts'}",
+            "-p",
+            MACOS_TEX_PROFILE,
+            *command,
+        ]
+    wrapper = [
+        executable,
+        "--unshare-all",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]
+    # Mount runtime data individually so the host home and unrelated /etc files
+    # are absent. Keep the source path stable for latexmk and error locations.
+    for path in (
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/alternatives",
+        "/etc/fonts",
+        "/etc/texmf",
+        "/etc/ld.so.cache",
+        "/etc/localtime",
+        "/etc/papersize",
+        "/var/lib/texmf",
+        "/var/cache/fontconfig",
+    ):
+        wrapper.extend(["--ro-bind-try", path, path])
+    wrapper.extend(["--bind", str(source), str(source)])
+    for relative in (".fonts", ".local/share/fonts"):
+        wrapper.extend(
+            ["--ro-bind-try", str(Path.home() / relative), str(state / relative)]
+        )
+    return [*wrapper, "--chdir", str(source), "--", *command]
+
+
+def run_latexmk(source: Path, command: list[str], log: Path) -> int:
+    with (
+        tempfile.TemporaryDirectory(dir=source, prefix="arxiv-tex-") as scratch,
+        log.open("wb") as output,
+    ):
+        state = Path(scratch).resolve()
+        tex_bin = Path(shutil.which("latexmk") or "/usr/bin/latexmk").absolute().parent
+        env = {
+            "PATH": os.pathsep.join((str(tex_bin), "/usr/bin", "/bin")),
+            "HOME": str(state),
+            "TMPDIR": str(state),
+            "LANG": "en_US.UTF-8",
+            # LuaTeX's restricted file API needs a relative writable cache.
+            "TEXMFCACHE": f"{state.name}:$TEXMFSYSVAR",
+            "TEXMFOUTPUT": str(state),
+            "openout_any": "p",
+        }
+        if sys.platform == "darwin":
+            env["OSFONTDIR"] = (
+                f"{Path.home() / 'Library/Fonts'}:/Library/Fonts:/System/Library/Fonts"
+            )
+        with subprocess.Popen(
+            sandbox_command(source, state, command),
+            cwd=source,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as process:
+            try:
+                return process.wait(timeout=BUILD_TIMEOUT)
+            except subprocess.TimeoutExpired as exc:
+                raise ConversionError(
+                    f"LaTeX exceeded the {BUILD_TIMEOUT}s build deadline. Log: {log}"
+                ) from exc
+            finally:
+                # Also clean up helpers left behind after an exit or interruption.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def build_pdf(source: Path, main: Path, engine: str, log: Path) -> Path:
     command = [
         "latexmk",
@@ -403,27 +590,27 @@ def build_pdf(source: Path, main: Path, engine: str, log: Path) -> Path:
         "-halt-on-error",
         "-file-line-error",
         "-no-shell-escape",
-        str(main.relative_to(source)),
+        "./" + str(main.relative_to(source)),
     ]
-    # Permit system TeX packages; prohibit TeX writes outside the work directory.
-    environment = {**os.environ, "openout_any": "p"}
-    with log.open("wb") as output:
-        result = subprocess.run(
-            command,
-            cwd=source,
-            env=environment,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
+    status = run_latexmk(source, command, log)
     pdf = source / f"{main.stem}.pdf"
-    if result.returncode or not pdf.is_file():
+    if status or pdf.is_symlink() or not pdf.is_file():
         raise ConversionError(latex_failure(source, main, log))
     final_log = pdf.with_suffix(".log")
+    if final_log.is_symlink() or not final_log.is_file():
+        raise ConversionError(f"Missing regular TeX log file: {final_log}")
     messages = final_log.read_text(errors="replace")
     issues = []
     if re.search(r"Overfull \\[hv]box", messages):
         issues.append("content overflows (check wide tables and equations)")
+    for warning in dict.fromkeys(
+        re.findall(
+            r"Float too large for page by [\d.]+pt(?:\s+on input line \d+)?", messages
+        )
+    ):
+        issues.append(" ".join(warning.split()))
+    if "arxiv-readable: acmart keeps its class line spacing" in messages:
+        issues.append("acmart kept its class line spacing")
     if "Missing character:" in messages:
         issues.append("missing font glyphs")
     if (
@@ -438,6 +625,21 @@ def build_pdf(source: Path, main: Path, engine: str, log: Path) -> Path:
             file=sys.stderr,
         )
     return pdf
+
+
+def publish_pdf(pdf: Path, output: Path) -> None:
+    """Replace the destination only after the complete copy has closed."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if pdf == output:
+        return
+    with tempfile.TemporaryDirectory(
+        dir=output.parent, prefix=".arxiv-readable-"
+    ) as temp:
+        staging = Path(temp) / "output.pdf"
+        shutil.copyfile(pdf, staging)
+        if output.exists():
+            staging.chmod(stat.S_IMODE(output.stat().st_mode) & 0o777)
+        os.replace(staging, output)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -532,7 +734,11 @@ def convert(args: argparse.Namespace) -> int:
                     "The working directory must be outside the reused source directory."
                 )
             print(f"Copying local source directory: {local_source}", file=sys.stderr)
-            shutil.copytree(local_source, source)
+            shutil.copytree(local_source, source, symlinks=True)
+            if any(path.is_symlink() for path in source.rglob("*")):
+                raise ConversionError(
+                    "Local source directories must contain regular files and directories, without links."
+                )
         else:
             if local_source is not None:
                 print(f"Reusing local source: {local_source}", file=sys.stderr)
@@ -565,9 +771,7 @@ def convert(args: argparse.Namespace) -> int:
             or (args.output_dir or Path.cwd())
             / output_filename(args.url, args.font, args.spacing)
         ).resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        if pdf != output:
-            shutil.copyfile(pdf, output)
+        publish_pdf(pdf, output)
         print(output)
         return 0
     except (ConversionError, OSError, tarfile.TarError) as exc:
@@ -652,6 +856,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConversionError(
                     f"Missing {executable}; install TeX Live (MacTeX on macOS)."
                 )
+        sandbox_executable()
         return convert_folder(args) if is_folder else convert(args)
     except (ConversionError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

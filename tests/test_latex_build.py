@@ -15,6 +15,20 @@ import arxiv_readable as app
     "set ARXIV_READABLE_TEX_TESTS=1 to run local TeX builds",
 )
 class LatexBuildTests(unittest.TestCase):
+    def test_sandbox_can_read_the_paper_and_cannot_read_a_sibling_file(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            source = root / "source"
+            source.mkdir()
+            for path in (source / "paper.txt", root / "sibling.txt"):
+                path.write_text("sandbox fixture\n")
+            log = root / "probe.log"
+            self.assertEqual(app.run_latexmk(source, ["/bin/cat", "paper.txt"], log), 0)
+            self.assertEqual(log.read_text(), "sandbox fixture\n")
+            self.assertNotEqual(
+                app.run_latexmk(source, ["/bin/cat", str(root / "sibling.txt")], log), 0
+            )
+
     def test_failure_points_to_included_source_file_and_line(self):
         for engine in ("lualatex", "xelatex"):
             with self.subTest(engine=engine):
@@ -44,7 +58,7 @@ class LatexBuildTests(unittest.TestCase):
 
     def test_layout_fonts_and_table_width_are_preserved_without_leaking_to_body(self):
         styles = {
-            "legacy": r"\usepackage[T1]{fontenc}\usepackage{mathptmx,helvet}",
+            "legacy": r"\usepackage[T1]{fontenc}\usepackage{mathptmx,helvet,courier}",
             "legacy-sans": (
                 r"\usepackage[T1]{fontenc}\usepackage{helvet}"
                 r"\renewcommand{\familydefault}{\sfdefault}"
@@ -99,6 +113,7 @@ y &= 1 + \text{another description}
 \end{align*}
 \[x = \text{\reportfont{bracket-display}a bracketed display}\]
 \reportfont{body-after}Reading text after the tables.
+\texttt{\reportfont{inline-code}example()}
 {\small\reportfont{body-small}Smaller reading text.}
 {\sffamily\reportfont{body-sans}Sans-serif reading text.}
 \end{document}
@@ -201,6 +216,38 @@ y &= 1 + \text{another description}
                             xheights[1]["body-sans"],
                             delta=0.01,
                         )
+
+    def test_acmart_affiliation_title_state_and_class_spacing(self):
+        document = r"""\documentclass[manuscript,screen]{acmart}
+\title{Reading copy}
+\author{Example Author}
+\affiliation{\institution{Example University}\city{Philadelphia}\country{USA}}
+\begin{document}
+\maketitle
+\makeatletter
+\if@ACM@maketitle@typeset\typeout{ACM-TITLE-COMPLETE}\fi
+\makeatother
+Body text.
+\end{document}
+"""
+        for engine in ("lualatex", "xelatex"):
+            for spacing in (1.0, 1.5):
+                with (
+                    self.subTest(engine=engine, spacing=spacing),
+                    tempfile.TemporaryDirectory() as work,
+                ):
+                    source = Path(work).resolve()
+                    main = source / "main.tex"
+                    main.write_text(document)
+                    app.patch_preamble(
+                        source, main, "lmroman10-regular.otf", spacing, None
+                    )
+                    pdf = app.build_pdf(source, main, engine, source / "build.log")
+                    log = pdf.with_suffix(".log").read_text(errors="replace")
+                    self.assertIn("ACM-TITLE-COMPLETE", log)
+                    self.assertEqual(
+                        "acmart keeps its class line spacing" in log, spacing != 1
+                    )
 
     def test_nested_document_with_existing_bibliography_and_spacing_override(self):
         for engine in ("lualatex", "xelatex"):

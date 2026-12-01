@@ -1,0 +1,26 @@
+name: Converter tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install TeX engines, class files and bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap latexmk \
+            texlive-luatex texlive-xetex texlive-latex-extra texlive-publishers \
+            texlive-fonts-recommended texlive-fonts-extra lmodern
+      - name: Run unit and TeX integration tests
+        env:
+          ARXIV_READABLE_TEX_TESTS: "1"
+        run: python -m unittest discover -s tests -v

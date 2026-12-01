@@ -2,6 +2,7 @@ import contextlib
 import io
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 
@@ -149,6 +150,34 @@ class FolderConversionTests(unittest.TestCase):
         self.assertFalse(self.work.exists())
         self.assertFalse((self.folder / "readable").exists())
         self.assertIn("No PDFs with arXiv ID filenames", stderr.getvalue())
+
+    def test_interrupted_response_fails_one_paper_and_batch_continues(self):
+        self.make_inputs(["1706.03762.pdf", "2111.02080.pdf"])
+
+        class InterruptedResponse(io.BytesIO):
+            headers = {}
+
+            def read(self, size):
+                raise IncompleteRead(b"partial")
+
+        complete = io.BytesIO(DOCUMENT)
+        complete.headers = {"Content-Length": str(len(DOCUMENT))}
+        stderr = io.StringIO()
+        with (
+            patch.object(app, "urlopen", side_effect=[InterruptedResponse(), complete]),
+            patch.object(app.shutil, "which", return_value="/example/latexmk"),
+            patch.object(app, "build_pdf", side_effect=self.build),
+            patch.object(app.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            status = app.main([str(self.folder), "--work-dir", str(self.work)])
+        self.assertEqual(status, 1)
+        self.assertIn("1 converted, 1 failed", stderr.getvalue())
+        self.assertIn("Failed papers: 1706.03762", stderr.getvalue())
+        self.assertEqual(
+            len(list((self.folder / "readable").glob("2111.02080-*.pdf"))), 1
+        )
 
     def test_folder_rejects_single_paper_options(self):
         for options, message in (

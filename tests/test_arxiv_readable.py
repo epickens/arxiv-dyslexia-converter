@@ -2,6 +2,9 @@ import argparse
 import contextlib
 import gzip
 import io
+import os
+import signal
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -163,6 +166,34 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(len(masked), len(text))
         self.assertEqual(len(app.BEGIN_DOCUMENT.findall(masked)), 1)
 
+    def test_reconversion_preserves_edits_on_both_sides_of_new_and_legacy_blocks(self):
+        self.source.mkdir()
+        main = self.source / "paper.tex"
+        before = "\\newcommand{\\beforeprefs}{Before}\n"
+        after = "\\newcommand{\\afterprefs}{After}\n"
+        head = "\\documentclass{article}\n" + before
+        body = "\\begin{document}\\beforeprefs\\afterprefs\\end{document}\n"
+        main.write_text(head + body)
+        app.patch_preamble(self.source, main, "Arial", 1.0, None)
+        current = main.read_text().replace(body, after + body)
+        legacy = (
+            head
+            + app.PREFERENCES_MARKER
+            + "\\RequirePackage{setspace}\n"
+            + "\\AddToHook{begindocument/end}{\\setstretch{1}\\normalfont}\n"
+            + after
+            + body
+        )
+        for old in (current, legacy, legacy.replace("\n", "\r\n")):
+            with self.subTest(old=old[:40]):
+                main.write_bytes(old.encode())
+                app.patch_preamble(self.source, main, "OpenDyslexic", 1.5, None)
+                updated = main.read_text()
+                self.assertEqual(updated.count(app.PREFERENCES_MARKER), 1)
+                self.assertEqual(updated.split(app.PREFERENCES_END)[1], after + body)
+                self.assertTrue(updated.startswith(head))
+                self.assertNotIn(r"\setstretch{1}", updated)
+
     def test_pdftex_output_hints_are_disabled_only_in_preamble(self):
         self.source.mkdir()
         main = self.source / "paper.tex"
@@ -209,14 +240,16 @@ class ConverterTests(unittest.TestCase):
         (self.source / "main.pdf").write_bytes(b"%PDF-test")
         (self.source / "main.log").write_text(
             r"Overfull \hbox (50.0pt too wide)" + "\nMissing character: missing glyph\n"
+            "LaTeX Warning: Float too large for page by 67.9695pt on input line 60.\n"
         )
         messages = io.StringIO()
-        with patch.object(app.subprocess, "run") as run:
-            run.return_value.returncode = 0
+        with patch.object(app, "run_latexmk", return_value=0) as run:
             with contextlib.redirect_stderr(messages):
                 app.build_pdf(self.source, main, "lualatex", self.work / "build.log")
         self.assertIn("content overflows", messages.getvalue())
         self.assertIn("missing font glyphs", messages.getvalue())
+        self.assertIn("67.9695pt on input line 60", messages.getvalue())
+        self.assertEqual(run.call_args.args[1][-1], "./main.tex")
 
     def test_build_failure_shows_wrapped_error_and_source_locations(self):
         self.source.mkdir()
@@ -234,12 +267,12 @@ class ConverterTests(unittest.TestCase):
             "./main.aux:198:  ==> Fatal error occurred, no output PDF file produced!\n"
         )
 
-        def failed_build(command, **kwargs):
-            kwargs["stdout"].write(transcript.encode())
-            return app.subprocess.CompletedProcess(command, 1)
+        def failed_build(source, command, log):
+            log.write_text(transcript)
+            return 1
 
         with (
-            patch.object(app.subprocess, "run", side_effect=failed_build),
+            patch.object(app, "run_latexmk", side_effect=failed_build),
             self.assertRaises(app.ConversionError) as raised,
         ):
             app.build_pdf(self.source, main, "lualatex", log)
@@ -300,6 +333,7 @@ class ConverterTests(unittest.TestCase):
 
     def test_download_uses_source_endpoint_and_limits_size(self):
         response = io.BytesIO(b"large payload")
+        response.headers = {}
         with patch.object(app, "urlopen", return_value=response) as opened:
             with (
                 patch.object(app, "MAX_DOWNLOAD", 4),
@@ -309,6 +343,94 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(
             opened.call_args.args[0].full_url, "https://arxiv.org/src/1706.03762v7"
         )
+
+    def test_short_response_with_content_length_fails(self):
+        response = io.BytesIO(b"partial")
+        response.headers = {"Content-Length": "50"}
+        with (
+            patch.object(app, "urlopen", return_value=response),
+            self.assertRaisesRegex(app.ConversionError, "7 of 50"),
+        ):
+            app.download_source("1706.03762", self.archive)
+
+    def test_failed_publication_preserves_previous_pdf_and_removes_staging(self):
+        pdf = self.work / "build.pdf"
+        pdf.write_bytes(b"new reading copy")
+        output = self.work / "published" / "paper.pdf"
+        output.parent.mkdir()
+        output.write_bytes(b"previous copy")
+
+        def short_write(src, dest):
+            dest.write_bytes(src.read_bytes()[:3])
+            raise OSError("simulated write failure")
+
+        with (
+            patch.object(app.shutil, "copyfile", side_effect=short_write),
+            self.assertRaises(OSError),
+        ):
+            app.publish_pdf(pdf, output)
+        self.assertEqual(list(output.parent.iterdir()), [output])
+        self.assertEqual(output.read_bytes(), b"previous copy")
+
+    def test_build_deadline_cleans_process_group_with_a_private_environment(self):
+        self.source.mkdir()
+        with (
+            patch.dict(os.environ, {"EXAMPLE_CREDENTIAL": "fixture"}),
+            patch.object(app, "sandbox_command", return_value=["isolated-tool"]),
+            patch.object(subprocess, "Popen") as launch,
+            patch.object(os, "killpg") as kill,
+            self.assertRaisesRegex(app.ConversionError, "deadline"),
+        ):
+            process = launch.return_value.__enter__.return_value
+            process.wait.side_effect = subprocess.TimeoutExpired("latexmk", 300)
+            app.run_latexmk(self.source, ["latexmk"], self.work / "build.log")
+        process.wait.assert_called_once_with(timeout=app.BUILD_TIMEOUT)
+        kill.assert_called_once_with(process.pid, signal.SIGKILL)
+        options = launch.call_args.kwargs
+        self.assertTrue(options["start_new_session"])
+        self.assertNotIn("EXAMPLE_CREDENTIAL", options["env"])
+        self.assertNotEqual(options["env"]["HOME"], os.environ.get("HOME"))
+
+    def test_linux_requires_bubblewrap_before_downloading(self):
+        with (
+            patch.object(app.sys, "platform", "linux"),
+            patch.object(
+                app.shutil,
+                "which",
+                side_effect=lambda name: (
+                    None if name == "bwrap" else f"/usr/bin/{name}"
+                ),
+            ),
+            patch.object(app, "download_source") as download,
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            result = app.main(["1706.03762"])
+        self.assertEqual(result, 1)
+        self.assertIn("bubblewrap", errors.getvalue())
+        download.assert_not_called()
+
+    def test_linux_wrapper_mounts_build_directory_and_system_tex(self):
+        state = self.source / "arxiv-tex-private"
+        with (
+            patch.object(app.sys, "platform", "linux"),
+            patch.object(app.shutil, "which", return_value="/usr/bin/bwrap"),
+        ):
+            command = app.sandbox_command(
+                self.source, state, ["latexmk", "./paper.tex"]
+            )
+        self.assertEqual(command[0], "/usr/bin/bwrap")
+        self.assertIn("--unshare-all", command)
+        self.assertIn("--die-with-parent", command)
+        self.assertEqual(
+            [
+                command[i + 1 : i + 3]
+                for i, arg in enumerate(command)
+                if arg == "--bind"
+            ],
+            [[str(self.source), str(self.source)]],
+        )
+        self.assertNotIn(str(Path.home()), command)
+        self.assertEqual(command[-3:], ["--", "latexmk", "./paper.tex"])
 
     def test_cli_failure_retains_source_and_preserves_existing_output(self):
         fixture = self.work / "fixture.tex"

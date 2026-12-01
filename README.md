@@ -16,6 +16,10 @@ Some papers need manual edits. Check the layout of each PDF you create.
   default engine; use `--engine xelatex` if only XeLaTeX is installed.
 - [OpenDyslexic](https://opendyslexic.org/) installed as a system font, or a
   different installed font passed with `--font`.
+- On macOS, the converter uses the built-in `sandbox-exec`. On Linux,
+  install `bubblewrap` and enable the user namespaces it requires. Use a
+  system TeX Live installation so the compiler and packages are visible inside
+  the sandbox. Windows users can run the Linux version under WSL2.
 
 The script has no Python package dependencies.
 
@@ -162,8 +166,8 @@ Run `uv run arxiv_readable.py --help` for all options.
 4. Run `latexmk` with LuaLaTeX by default, then retry with XeLaTeX if needed and
    available. `latexmk` runs the passes needed to resolve citations and
    cross-references. Keep the main filename so the build can use a supplied `.bbl`.
-5. Copy the generated PDF to the output path. An existing output is replaced
-   only after the build succeeds.
+5. Stage the completed PDF on the destination filesystem and atomically replace
+   the output. If copying fails, your previous reading copy stays intact.
 
 The working directory keeps the source archive, edited source, and `build.log`,
 even if the build fails. A XeLaTeX retry writes a separate `build-xelatex.log`.
@@ -202,17 +206,16 @@ conversion returns a failure status and keeps any existing output PDF.
 
 After editing the working source, rerun with `--source /path/to/work/source`
 and the same paper ID. This also works for individual papers from a folder run.
-If you edit the generated font/spacing block, rebuild that source directly with
-`latexmk` from the source folder. `--source` replaces that block, including edits
-to the injected hooks and spacing settings. It keeps edits elsewhere in the
-source.
+Put manual preamble edits before the reading preferences comment or after its
+end comment. Reusing the source replaces only the settings between those
+markers. Older copies are recognized by their final generated spacing hook.
 
 ## Limits and troubleshooting
 
 - **Review the PDF's layout.** Wide equations, custom tables, and extra spacing
   can cause text to overflow or change page breaks. The converter reports
-  overfull boxes, missing characters, and unresolved references from the final
-  TeX log. It does not reflow tables, remove columns, or resize figures.
+  overfull boxes, oversized floats with their input line numbers when available,
+  missing characters, and unresolved references from the final TeX log.
   A successful build does not guarantee that every page looks right.
 - **Not every submission has usable LaTeX source.** PDF-only submissions, plain
   TeX, and unavailable sources produce an error. arXiv requires TeX source when
@@ -223,26 +226,19 @@ source.
   XeLaTeX can resolve some engine incompatibilities; inspect both logs if it
   also fails. Missing fonts, publisher styles, old bibliography formats,
   EPS figures, and external conversion tools can also prevent a build.
-- **ACM `acmart`: misleading affiliation errors.** `No country present for an
-  affiliation` can occur even when the source has correct `\country{...}` fields.
-  The converter's title-font wrapper can undo settings the template needs for
-  PDF metadata. This happened with `2603.03242v1` and `2606.11961v1`; both already
-  include countries. These cases need manual changes to the generated
-  `cmd/maketitle/before` and `cmd/maketitle/after` hooks. Removing the wrapper can
-  change the title's appearance and expose the spacing error below.
-- **ACM `acmart`: forbidden line-spacing changes.** `An attempt to redefine
-  \baselinestretch detected. Please do not do this for ACM submissions!` is a
-  fatal error. It occurred with the default `--spacing 1.0` after removing the
-  title wrapper in both papers above. The converter stops and does not save an
-  output PDF. For a personal reading copy, you may need to remove the generated
-  spacing overrides or adjust the template's spacing check. The converter does
-  not bypass these checks.
+- **ACM papers keep their class line spacing.** For `acmart`, the converter
+  applies the reading font to the body and uses the class's own title group so
+  author and affiliation metadata survive. If you request a multiplier other
+  than 1.0, the converter reports that the class spacing was retained.
 - **The paper can override your font and spacing.** The converter adds settings
   at the end of the preamble. Font or spacing commands later in the document
   still apply.
-- **Downloaded TeX is not fully sandboxed.** Builds disable shell escape and
-  ignore `.latexmkrc` files. Extraction rejects links and paths outside the
-  working directory. Downloads and extracted files have size limits.
+- **Compiler isolation.** Each engine runs with a private home and cache, a
+  minimal environment, system TeX and font files, and a writable copy of the
+  paper. The build runs offline with a five-minute deadline per engine attempt.
+  Source archives and reused source directories must be free of links.
+  If the sandbox cannot start, the conversion fails. Full engine logs remain
+  in the work directory.
 
 ## Example builds
 
